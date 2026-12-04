@@ -3,9 +3,11 @@
 import asyncio
 import logging
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 
@@ -18,6 +20,17 @@ DEFAULT_TIMEOUT = 30.0
 MIN_REQUEST_INTERVAL = 0.15  # 150ms between requests to avoid rate limiting
 TOKEN_ENDPOINT = "/users/v3/token"
 TOKEN_REFRESH_BUFFER = 60  # Refresh token 60s before expiry
+_no_write_retry: ContextVar[bool] = ContextVar("tp_no_write_retry", default=False)
+
+
+@contextmanager
+def no_write_retry() -> Iterator[None]:
+    """Prevent replaying writes in a single approved tool invocation."""
+    token = _no_write_retry.set(True)
+    try:
+        yield
+    finally:
+        _no_write_retry.reset(token)
 
 
 class APIError(Exception):
@@ -364,7 +377,8 @@ class TPClient:
             if response.status_code == 401 and _retry_on_401:
                 # Token might have expired mid-request, clear and retry once
                 self._token_cache.clear()
-                return await self._request(method, endpoint, json=json, params=params, _retry_on_401=False)
+                if not _no_write_retry.get() or method.upper() in {"GET", "HEAD"}:
+                    return await self._request(method, endpoint, json=json, params=params, _retry_on_401=False)
 
             return self._handle_response(response)
 
