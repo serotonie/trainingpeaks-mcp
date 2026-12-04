@@ -1,17 +1,52 @@
+import asyncio
 import json
 import os
+import threading
 import unittest
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from mcp.types import CallToolRequestParams, TextContent
+import httpx
+from mcp.types import CallToolRequestParams, TextContent, Tool, ToolAnnotations
 from starlette.testclient import TestClient
+from tp_mcp.client.http import APIResponse, TPClient, no_write_retry
 
+from approval import ApprovalError, ApprovalStore
 import server
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_approved_writes_are_not_retried_on_401(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request.method)
+            return httpx.Response(401 if len(requests) % 2 else 200, json={})
+
+        client = TPClient()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+            client._client = http_client
+            with (
+                patch.object(client, "_ensure_access_token", new_callable=AsyncMock,
+                             return_value=APIResponse(success=True)),
+                patch.object(client, "_throttle", new_callable=AsyncMock),
+            ):
+                with no_write_retry():
+                    result = await client._request("POST", "/test")
+                self.assertFalse(result.success)
+                self.assertEqual(requests, ["POST"])
+                requests.clear()
+                with no_write_retry():
+                    result = await client._request("GET", "/test")
+                self.assertTrue(result.success)
+                self.assertEqual(requests, ["GET", "GET"])
+                requests.clear()
+                result = await client._request("POST", "/test")
+                self.assertTrue(result.success)
+                self.assertEqual(requests, ["POST", "POST"])
+
     async def test_offline_blocks_all_tool_calls_even_with_cookie(self):
         with (
             patch.dict(os.environ, {"TP_LIVE_ENABLED": "false", "TP_AUTH_COOKIE": "unused"}),
@@ -85,6 +120,19 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     async with server.lifespan(server.app):
                         self.assertEqual(os.environ["TP_AUTH_COOKIE"], "test-only-cookie")
 
+    async def test_approval_mode_fails_closed_without_its_secret_and_store(self):
+        with patch.dict(os.environ, {"TP_APPROVAL_REQUIRED": "true"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "TP_APPROVAL_TOKEN_FILE"):
+                async with server.lifespan(server.app):
+                    self.fail("Server must not start")
+            with patch.object(server.upstream, "call_tool", new_callable=AsyncMock) as call:
+                with patch.dict(os.environ, {"TP_LIVE_ENABLED": "true", "TP_READ_ONLY": "false"}):
+                    result = await server.call_tool(None, CallToolRequestParams(
+                        name="tp_delete_workout", arguments={"workout_id": "1"},
+                    ))
+                self.assertEqual(json.loads(result.content[0].text)["error_code"], "APPROVAL_UNAVAILABLE")
+                call.assert_not_awaited()
+
     def test_invalid_mode_is_rejected(self):
         with patch.dict(os.environ, {"TP_LIVE_ENABLED": "yes"}):
             with self.assertRaises(ValueError):
@@ -92,9 +140,318 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"TP_READ_ONLY": "yes"}):
             with self.assertRaises(ValueError):
                 server.read_only()
+        with patch.dict(os.environ, {"TP_APPROVAL_REQUIRED": "yes"}):
+            with self.assertRaises(ValueError):
+                server.approval_required()
+
+
+class ApprovalStoreTests(unittest.TestCase):
+    def test_expiry_during_claim_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            with patch("approval.time.time", return_value=100):
+                proposal = store.create("tp_delete_workout", {"workout_id": "1"})
+            expiry = proposal["expires_at"]
+            with patch("approval.time.time", side_effect=[expiry - 1, expiry]):
+                with self.assertRaisesRegex(ApprovalError, "expired before dispatch"):
+                    store.claim(proposal["id"])
+            self.assertEqual(store.get(proposal["id"])["status"], "expired")
+            with self.assertRaises(ApprovalError):
+                store.claim(proposal["id"])
+
+    def test_simultaneous_claims_allow_only_one_winner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            proposal = store.create("tp_delete_workout", {"workout_id": "1"})
+            barrier = threading.Barrier(12)
+
+            def claim():
+                barrier.wait(timeout=10)
+                try:
+                    return store.claim(proposal["id"])["id"]
+                except ApprovalError:
+                    return None
+
+            with ThreadPoolExecutor(max_workers=12) as executor:
+                results = list(executor.map(lambda _: claim(), range(12)))
+            self.assertEqual(results.count(proposal["id"]), 1)
+            self.assertEqual(store.get(proposal["id"])["status"], "in_progress_or_unknown")
+
+    def test_expired_and_claimed_proposals_cannot_execute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            with patch("approval.time.time", return_value=100):
+                expired = store.create("tp_delete_workout", {"workout_id": "1"})
+            with patch("approval.time.time", return_value=100 + 24 * 60 * 60):
+                self.assertEqual(store.get(expired["id"])["status"], "expired")
+                with self.assertRaises(ApprovalError):
+                    store.claim(expired["id"])
+            pending = store.create("tp_delete_workout", {"workout_id": "2"})
+            self.assertEqual(store.claim(pending["id"])["arguments"], {"workout_id": "2"})
+            self.assertEqual(store.get(pending["id"])["status"], "in_progress_or_unknown")
+            self.assertEqual(store.get(pending["id"])["arguments"], {"workout_id": "2"})
+            with self.assertRaises(ApprovalError):
+                ApprovalStore(Path(directory)).claim(pending["id"])
+
+    def test_invalid_ids_cannot_escape_storage_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ApprovalError):
+                ApprovalStore(Path(directory)).get("../secret")
 
 
 class HTTPTests(unittest.TestCase):
+    def test_approval_is_private_bound_to_exact_action_and_single_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = {
+                "TP_LIVE_ENABLED": "true",
+                "TP_READ_ONLY": "false",
+                "TP_APPROVAL_REQUIRED": "true",
+            }
+            with (
+                patch.dict(os.environ, env),
+                patch.object(server, "approval_store", ApprovalStore(Path(directory))),
+                patch.object(server, "approval_token", "test-only-token"),
+                patch.object(
+                    server.upstream,
+                    "call_tool",
+                    new_callable=AsyncMock,
+                    return_value=[TextContent(type="text", text='{"success": true}')],
+                ) as call,
+            ):
+                client = TestClient(server.app, base_url="http://trainingpeaks:3000")
+                body = asyncio.run(server.call_tool(None, CallToolRequestParams(
+                    name="tp_delete_workout", arguments={"workout_id": "123"},
+                )))
+                self.assertTrue(body.is_error)
+                proposal = json.loads(body.content[0].text)["proposal"]
+                call.assert_not_awaited()
+                path = f"/approvals/{proposal['id']}"
+                self.assertEqual(client.get(path).status_code, 401)
+                self.assertEqual(client.post(path).status_code, 401)
+                headers = {"Authorization": "Bearer test-only-token"}
+                self.assertEqual(client.get(path, headers=headers).json()["arguments"], {"workout_id": "123"})
+                result = client.post(path, headers=headers, json={"workout_id": "different"})
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json()["status"], "completed")
+                call.assert_awaited_once_with("tp_delete_workout", {"workout_id": "123"})
+                self.assertEqual(client.post(path, headers=headers).status_code, 409)
+                self.assertEqual(client.get(path, headers=headers).json()["status"], "completed")
+                self.assertEqual(client.get(path, headers=headers).json()["arguments"], {"workout_id": "123"})
+                call.assert_awaited_once()
+
+    def test_invalid_action_is_not_proposed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.dict(os.environ, {
+                    "TP_LIVE_ENABLED": "true",
+                    "TP_READ_ONLY": "false",
+                    "TP_APPROVAL_REQUIRED": "true",
+                }),
+                patch.object(server, "approval_store", ApprovalStore(Path(directory))),
+                patch.object(server.upstream, "call_tool", new_callable=AsyncMock) as call,
+            ):
+                result = asyncio.run(server.call_tool(None, CallToolRequestParams(
+                    name="tp_delete_workout", arguments={},
+                )))
+                self.assertTrue(result.is_error)
+                self.assertEqual(json.loads(result.content[0].text)["error_code"], "INVALID_ARGUMENTS")
+                call.assert_not_awaited()
+
+    def test_new_read_only_annotated_tool_requires_approval_until_reviewed(self):
+        tool = Tool(
+            name="tp_get_future_tool", input_schema={"type": "object"},
+            annotations=ToolAnnotations(read_only_hint=True),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.dict(os.environ, {
+                    "TP_LIVE_ENABLED": "true", "TP_READ_ONLY": "false", "TP_APPROVAL_REQUIRED": "true",
+                }),
+                patch.object(server.upstream, "TOOLS", [tool]),
+                patch.object(server, "approval_store", ApprovalStore(Path(directory))),
+                patch.object(server.upstream, "call_tool", new_callable=AsyncMock) as call,
+            ):
+                result = asyncio.run(server.call_tool(None, CallToolRequestParams(name=tool.name, arguments={})))
+                self.assertEqual(json.loads(result.content[0].text)["error_code"], "CONFIRMATION_REQUIRED")
+                call.assert_not_awaited()
+
+    def test_bulk_actions_cannot_be_proposed_or_confirmed(self):
+        examples = (
+            ("tp_apply_training_plan", {"plan_id": 1, "start_date": "2027-01-01"}),
+            ("tp_reorder_workouts", {"workout_ids": [1, 2]}),
+            ("tp_add_athletes_to_group", {"group_id": "1", "athlete_ids": [1, 2]}),
+            ("tp_remove_athletes_from_group", {"group_id": "1", "athlete_ids": [1, 2]}),
+            ("tp_schedule_library_workout", {
+                "library_id": "1", "item_id": "2", "date": "2027-01-01", "athletes": ["1", "2"],
+            }),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            with (
+                patch.dict(os.environ, {
+                    "TP_LIVE_ENABLED": "true", "TP_READ_ONLY": "false", "TP_APPROVAL_REQUIRED": "true",
+                }),
+                patch.object(server, "approval_store", store),
+                patch.object(server, "approval_token", "test-only-token"),
+                patch.object(server.upstream, "call_tool", new_callable=AsyncMock) as call,
+            ):
+                client = TestClient(server.app, base_url="http://trainingpeaks:3000")
+                for name, arguments in examples:
+                    with self.subTest(name=name):
+                        result = asyncio.run(server.call_tool(None, CallToolRequestParams(
+                            name=name, arguments=arguments,
+                        )))
+                        self.assertEqual(json.loads(result.content[0].text)["error_code"], "UNSAFE_BULK_ACTION")
+                        old_proposal = store.create(name, arguments)
+                        response = client.post(
+                            f"/approvals/{old_proposal['id']}",
+                            headers={"Authorization": "Bearer test-only-token"},
+                        )
+                        self.assertEqual(response.status_code, 403)
+                        self.assertEqual(store.get(old_proposal["id"])["status"], "blocked")
+                for name, arguments in (
+                    ("tp_add_athletes_to_group", {"group_id": "1", "athlete_ids": [1]}),
+                    ("tp_schedule_library_workout", {
+                        "library_id": "1", "item_id": "2", "date": "2027-01-01", "athletes": ["1"],
+                    }),
+                ):
+                    result = asyncio.run(server.call_tool(None, CallToolRequestParams(
+                        name=name, arguments=arguments,
+                    )))
+                    self.assertEqual(json.loads(result.content[0].text)["error_code"], "CONFIRMATION_REQUIRED")
+                call.assert_not_awaited()
+
+    def test_outdated_proposals_cannot_execute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            with (
+                patch.dict(os.environ, {
+                    "TP_LIVE_ENABLED": "true", "TP_READ_ONLY": "false", "TP_APPROVAL_REQUIRED": "true",
+                }),
+                patch.object(server, "approval_store", store),
+                patch.object(server, "approval_token", "test-only-token"),
+                patch.object(server.upstream, "call_tool", new_callable=AsyncMock) as call,
+            ):
+                client = TestClient(server.app, base_url="http://trainingpeaks:3000")
+                for name, arguments in (
+                    ("tp_delete_workout", {}),
+                    ("tp_no_longer_exists", {}),
+                    ("tp_get_profile", {}),
+                ):
+                    with self.subTest(name=name):
+                        proposal = store.create(name, arguments)
+                        path = f"/approvals/{proposal['id']}"
+                        headers = {"Authorization": "Bearer test-only-token"}
+                        self.assertEqual(client.post(path, headers=headers).status_code, 403)
+                        self.assertEqual(store.get(proposal["id"])["status"], "blocked")
+                        self.assertEqual(client.post(path, headers=headers).status_code, 409)
+                call.assert_not_awaited()
+
+    def test_failed_or_uncertain_action_cannot_be_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            proposal = store.create("tp_delete_workout", {"workout_id": "123"})
+            with (
+                patch.dict(os.environ, {
+                    "TP_LIVE_ENABLED": "true",
+                    "TP_READ_ONLY": "false",
+                    "TP_APPROVAL_REQUIRED": "true",
+                }),
+                patch.object(server, "approval_store", store),
+                patch.object(server, "approval_token", "test-only-token"),
+                patch.object(server.upstream, "call_tool", new_callable=AsyncMock, side_effect=TimeoutError),
+            ):
+                client = TestClient(server.app, base_url="http://trainingpeaks:3000")
+                path = f"/approvals/{proposal['id']}"
+                headers = {"Authorization": "Bearer test-only-token"}
+                self.assertEqual(client.post(path, headers=headers).json()["status"], "unknown")
+                self.assertEqual(client.get(path, headers=headers).json()["arguments"], {"workout_id": "123"})
+                self.assertEqual(client.post(path, headers=headers).status_code, 409)
+
+    def test_returned_error_is_uncertain_and_cannot_be_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            proposal = store.create("tp_delete_workout", {"workout_id": "123"})
+            with (
+                patch.dict(os.environ, {
+                    "TP_LIVE_ENABLED": "true",
+                    "TP_READ_ONLY": "false",
+                    "TP_APPROVAL_REQUIRED": "true",
+                }),
+                patch.object(server, "approval_store", store),
+                patch.object(server, "approval_token", "test-only-token"),
+                patch.object(server.upstream, "call_tool", new_callable=AsyncMock,
+                             return_value=[TextContent(type="text", text='{"isError": true}')]) as call,
+            ):
+                client = TestClient(server.app, base_url="http://trainingpeaks:3000")
+                path = f"/approvals/{proposal['id']}"
+                headers = {"Authorization": "Bearer test-only-token"}
+                self.assertEqual(client.post(path, headers=headers).json()["status"], "unknown")
+                self.assertEqual(client.post(path, headers=headers).status_code, 409)
+                call.assert_awaited_once()
+
+    def test_approval_disables_http_write_retry_during_dispatch(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request.method)
+            return httpx.Response(401, json={})
+
+        async def upstream_call(name, arguments):
+            client = TPClient()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+                client._client = http_client
+                with (
+                    patch.object(client, "_ensure_access_token", new_callable=AsyncMock,
+                                 return_value=APIResponse(success=True)),
+                    patch.object(client, "_throttle", new_callable=AsyncMock),
+                ):
+                    result = await client._request("DELETE", "/test")
+            return [TextContent(type="text", text=json.dumps({"isError": not result.success}))]
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ApprovalStore(Path(directory))
+            proposal = store.create("tp_delete_workout", {"workout_id": "123"})
+            with (
+                patch.dict(os.environ, {
+                    "TP_LIVE_ENABLED": "true", "TP_READ_ONLY": "false", "TP_APPROVAL_REQUIRED": "true",
+                }),
+                patch.object(server, "approval_store", store),
+                patch.object(server, "approval_token", "test-only-token"),
+                patch.object(server.upstream, "call_tool", side_effect=upstream_call),
+            ):
+                client = TestClient(server.app, base_url="http://trainingpeaks:3000")
+                response = client.post(f"/approvals/{proposal['id']}",
+                                       headers={"Authorization": "Bearer test-only-token"})
+                self.assertEqual(response.json()["status"], "unknown")
+                self.assertEqual(requests, ["DELETE"])
+
+    def test_partial_or_empty_result_is_not_reported_as_completed(self):
+        for contents in (
+            [TextContent(type="text", text='{"success": false, "created": 2, "failed": 1}')],
+            [TextContent(type="text", text='{"added": [1], "errors": [{"message": "failed"}]}')],
+            [TextContent(type="text", text='{}')],
+            [TextContent(type="text", text='{"error": "failed"}')],
+            [TextContent(type="text", text='{"error_code": "API_ERROR"}')],
+            [],
+        ):
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory() as directory:
+                store = ApprovalStore(Path(directory))
+                proposal = store.create("tp_delete_workout", {"workout_id": "123"})
+                with (
+                    patch.dict(os.environ, {
+                        "TP_LIVE_ENABLED": "true", "TP_READ_ONLY": "false", "TP_APPROVAL_REQUIRED": "true",
+                    }),
+                    patch.object(server, "approval_store", store),
+                    patch.object(server, "approval_token", "test-only-token"),
+                    patch.object(server.upstream, "call_tool", new_callable=AsyncMock, return_value=contents),
+                ):
+                    client = TestClient(server.app, base_url="http://trainingpeaks:3000")
+                    path = f"/approvals/{proposal['id']}"
+                    headers = {"Authorization": "Bearer test-only-token"}
+                    self.assertEqual(client.post(path, headers=headers).json()["status"], "unknown")
+                    self.assertEqual(client.post(path, headers=headers).status_code, 409)
+
     def test_discovery_and_calls_over_http_without_live_access(self):
         headers = {
             "Accept": "application/json, text/event-stream",
