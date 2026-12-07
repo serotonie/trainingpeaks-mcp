@@ -82,13 +82,18 @@ service is not mistaken for an authenticated TrainingPeaks connection.
 
 Set `TP_ACTIVITY_POLL_ENABLED=true` and mount an existing private writable
 directory at `TP_ACTIVITY_POLL_DIR`. Live access must also be enabled.
-The HTTP MCP process checks the authenticated athlete every 900 seconds,
-without an LLM. It reads the last 30 calendar days in Europe/Zurich, including
-structured strength details (device uploads can have zero completed sets).
-Only completed sessions are observed; a planned session that later completes
-is a new event. Manual completions are included. The first successful scan
-establishes a baseline without notifications, including when it is empty.
-Both lists must succeed before advancing state. Poll failures are logged.
+Without an LLM, the HTTP MCP process refreshes the next seven days of planned
+workouts hourly and schedules checks 10 minutes after each usable planned
+finish time. An incomplete workout is checked up to four times at 15-minute
+intervals; a general hourly scan remains as a fallback for unscheduled,
+manual, delayed or strength sessions. Planned workouts without a usable start
+time or duration are covered by the fallback. Checks read the last 30 calendar
+days in Europe/Zurich, including structured strength details (device uploads
+can have zero completed sets). Only completed sessions are observed; a planned
+session that later completes is a new event. Manual completions are included.
+The first successful scan establishes a baseline without notifications,
+including when it is empty. Both completion lists must succeed before
+advancing state. Poll failures are logged and retried.
 
 Identities are athlete + workout kind + workout ID, not titles or timestamps.
 The private atomic state retains observed identities across restarts and queues
@@ -104,11 +109,12 @@ ledger is retained indefinitely: monitor storage and do not delete it casually.
 by the consumer. Retrying an acknowledgement is safe. These routes, like MCP,
 have **no HTTP authentication** and are exclusively for the private MCP network.
 Anyone on that network can read or acknowledge events; never publish them.
-Health includes `activityPolling` with `initialized`, `lastSuccess` and `pending`.
-Monitor a missing/stale successful scan (e.g. over 30 minutes) independently of
+Health includes `activityPolling` with `initialized`, `lastSuccess`, `pending`,
+the polling `strategy`, and the next planned and fallback check timestamps.
+Monitor a missing/stale successful scan (e.g. over 90 minutes) independently of
 HTTP availability and watch persistent polling errors.
 With polling enabled, health returns 503 before the first successful scan or
-after 30 minutes without one; allow a startup grace period for the initial scan.
+after 90 minutes without one; allow a startup grace period for the initial scan.
 
 The optional `docker/coach_activity_relay.py` runs in a Nanobot image, **not**
 the TrainingPeaks container. It uses the current Nanobot
