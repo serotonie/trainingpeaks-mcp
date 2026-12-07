@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-cache-dir --no-deps .
-COPY docker/approval.py docker/server.py docker/test_server.py ./
+COPY docker/approval.py docker/activity_polling.py docker/coach_activity_relay.py docker/server.py docker/test_server.py docker/test_activity_polling.py ./
 RUN python -m unittest -v
 
 USER 1000:1000
