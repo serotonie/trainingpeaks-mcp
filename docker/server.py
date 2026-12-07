@@ -10,12 +10,17 @@ from pathlib import Path
 import uvicorn
 from jsonschema import ValidationError, validate
 from mcp.server import Server, ServerRequestContext
+from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler, ResourceUpdated
 from mcp.server.streamable_http_manager import (
     StreamableHTTPASGIApp,
     StreamableHTTPSessionManager,
 )
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, TextContent
+from mcp.types import (
+    CallToolRequestParams, CallToolResult, EmptyResult, ListResourcesResult,
+    ListToolsResult, ReadResourceResult, Resource, TextContent,
+    TextResourceContents, Tool, ToolAnnotations,
+)
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -29,6 +34,33 @@ logger = logging.getLogger("trainingpeaks-http")
 approval_store: ApprovalStore | None = None
 approval_token: str | None = None
 activity_store: ActivityStore | None = None
+ACTIVITY_RESOURCE = "trainingpeaks://activity-events"
+ACTIVITY_ACK_TOOL = "tp_ack_activity_event"
+SESSION_IDLE_TIMEOUT = 1800
+subscription_bus = InMemorySubscriptionBus()
+listen_handler = ListenHandler(subscription_bus)
+legacy_subscribers = {}
+events_changed: asyncio.Event | None = None
+
+
+def mcp_events_enabled() -> bool:
+    value = os.environ.get("TP_MCP_EVENTS_ENABLED", "false")
+    if value not in ("true", "false"):
+        raise ValueError("TP_MCP_EVENTS_ENABLED must be true or false")
+    return value == "true"
+
+
+EVENT_ACK_DEFINITION = Tool(
+    name=ACTIVITY_ACK_TOOL,
+    description="Acknowledge one event after durable delivery to the single consumer.",
+    input_schema={
+        "type": "object",
+        "properties": {"event_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+        "required": ["event_id"],
+        "additionalProperties": False,
+    },
+    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True),
+)
 
 APPROVAL_READ_ONLY_TOOLS = frozenset({
     "tp_analyze_workout", "tp_auth_status", "tp_download_workout_file",
@@ -89,8 +121,11 @@ def unsafe_bulk_action(name: str, arguments: dict) -> bool:
 
 
 async def list_tools(ctx, params) -> ListToolsResult:
+    tools = [tool for tool in await upstream.list_tools() if allowed_tool(tool)]
+    if mcp_events_enabled():
+        tools.append(EVENT_ACK_DEFINITION)
     return ListToolsResult(
-        tools=[tool for tool in await upstream.list_tools() if allowed_tool(tool)]
+        tools=tools
     )
 
 
@@ -109,6 +144,19 @@ def tool_error(code: str, message: str) -> CallToolResult:
 async def call_tool(
     ctx: ServerRequestContext, params: CallToolRequestParams
 ) -> CallToolResult:
+    if params.name == ACTIVITY_ACK_TOOL and mcp_events_enabled():
+        if activity_store is None:
+            return tool_error("ACTIVITY_POLLING_DISABLED", "Activity polling is disabled.")
+        arguments = params.arguments or {}
+        try:
+            validate(arguments, EVENT_ACK_DEFINITION.input_schema)
+        except ValidationError as exc:
+            return tool_error("INVALID_ARGUMENTS", f"Invalid tool arguments: {exc.message}")
+        event_id = arguments["event_id"]
+        await asyncio.to_thread(activity_store.acknowledge, event_id)
+        return CallToolResult(content=[TextContent(
+            type="text", text=json.dumps({"acknowledged": event_id}),
+        )])
     if not live_enabled():
         logger.warning("Blocked tool %s: TrainingPeaks live access disabled", params.name)
         return tool_error(
@@ -155,20 +203,121 @@ async def call_tool(
     return CallToolResult(content=contents, is_error=is_error)
 
 
+async def list_resources(ctx, params) -> ListResourcesResult:
+    result = await upstream._on_list_resources(ctx, params)
+    if mcp_events_enabled() and (params is None or params.cursor is None):
+        result.resources.append(Resource(
+            name="activity-events",
+            uri=ACTIVITY_RESOURCE,
+            mime_type="application/json",
+            description="Pending events for one durable consumer; acknowledge only after delivery.",
+        ))
+    return result
+
+
+async def read_resource(ctx, params) -> ReadResourceResult:
+    if mcp_events_enabled() and str(params.uri) == ACTIVITY_RESOURCE:
+        if activity_store is None:
+            raise ValueError("Activity polling is disabled")
+        events = (await asyncio.to_thread(activity_store.pending))[:100]
+        return ReadResourceResult(contents=[TextResourceContents(
+            uri=ACTIVITY_RESOURCE, mime_type="application/json", text=json.dumps({"events": events}),
+        )])
+    return await upstream._on_read_resource(ctx, params)
+
+
+def session_id(ctx):
+    if ctx.request is None:
+        raise ValueError("An HTTP session is required for resource subscriptions")
+    result = ctx.request.headers.get("mcp-session-id")
+    if not result:
+        raise ValueError("An HTTP session is required for resource subscriptions")
+    return result
+
+
+async def subscribe_resource(ctx, params):
+    if str(params.uri) != ACTIVITY_RESOURCE:
+        raise ValueError("Unknown subscribable resource")
+    if activity_store is None:
+        raise ValueError("Activity polling is disabled")
+    sid = session_id(ctx)
+    if sid not in legacy_subscribers and len(legacy_subscribers) >= 1024:
+        raise ValueError("Too many resource subscribers")
+    legacy_subscribers[sid] = (ctx.session, time.monotonic())
+    return EmptyResult()
+
+
+async def unsubscribe_resource(ctx, params):
+    if str(params.uri) != ACTIVITY_RESOURCE:
+        raise ValueError("Unknown subscribable resource")
+    legacy_subscribers.pop(session_id(ctx), None)
+    return EmptyResult()
+
+
+class SubscriptionTransport:
+    def __init__(self, transport):
+        self.transport = transport
+
+    async def __call__(self, scope, receive, send):
+        headers = dict(scope.get("headers", []))
+        sid = headers.get(b"mcp-session-id", b"").decode("ascii", errors="ignore")
+        if sid in legacy_subscribers:
+            session, _ = legacy_subscribers[sid]
+            legacy_subscribers[sid] = (session, time.monotonic())
+        try:
+            await self.transport(scope, receive, send)
+        finally:
+            if scope.get("method") == "DELETE":
+                legacy_subscribers.pop(sid, None)
+
+
+async def publish_events():
+    async def notify(sid, session):
+        try:
+            await asyncio.wait_for(session.send_resource_updated(ACTIVITY_RESOURCE), timeout=5)
+        except Exception:
+            logger.exception("Could not notify MCP subscriber")
+            current = legacy_subscribers.get(sid)
+            if current is not None and current[0] is session:
+                legacy_subscribers.pop(sid, None)
+
+    while True:
+        try:
+            await asyncio.wait_for(events_changed.wait(), timeout=60)
+        except TimeoutError:
+            pass
+        changed = events_changed.is_set()
+        events_changed.clear()
+        now = time.monotonic()
+        for sid, (_, last_request) in list(legacy_subscribers.items()):
+            if now - last_request > SESSION_IDLE_TIMEOUT + 60:
+                legacy_subscribers.pop(sid, None)
+        if not changed:
+            continue
+        await subscription_bus.publish(ResourceUpdated(uri=ACTIVITY_RESOURCE))
+        await asyncio.gather(*(
+            notify(sid, session) for sid, (session, _) in list(legacy_subscribers.items())
+        ))
+
+
 server = Server(
     "trainingpeaks-mcp",
     version=upstream.__version__,
     on_list_tools=list_tools,
     on_call_tool=call_tool,
-    on_list_resources=upstream._on_list_resources,
-    on_read_resource=upstream._on_read_resource,
+    on_list_resources=list_resources,
+    on_read_resource=read_resource,
+    on_subscribe_resource=subscribe_resource if mcp_events_enabled() else None,
+    on_unsubscribe_resource=unsubscribe_resource if mcp_events_enabled() else None,
+    on_subscriptions_listen=listen_handler if mcp_events_enabled() else None,
 )
 server.extensions.update(upstream.server.extensions)
 
 manager = StreamableHTTPSessionManager(
     server,
-    json_response=True,
-    stateless=True,
+    json_response=not mcp_events_enabled(),
+    stateless=not mcp_events_enabled(),
+    session_idle_timeout=SESSION_IDLE_TIMEOUT if mcp_events_enabled() else None,
     security_settings=TransportSecuritySettings(
         allowed_hosts=["trainingpeaks:3000", "localhost:3000", "127.0.0.1:3000"],
         allowed_origins=["http://trainingpeaks:3000", "http://localhost:3000"],
@@ -178,7 +327,7 @@ manager = StreamableHTTPSessionManager(
 
 @asynccontextmanager
 async def lifespan(app: Starlette):
-    global approval_store, approval_token, activity_store
+    global approval_store, approval_token, activity_store, events_changed
     enabled = live_enabled()
     read_only()
     if approval_required():
@@ -204,10 +353,23 @@ async def lifespan(app: Starlette):
         raise ValueError("TP_ACTIVITY_POLL_ENABLED must be true or false")
     if polling == "true" and not enabled:
         raise ValueError("Activity polling requires TP_LIVE_ENABLED=true")
+    if mcp_events_enabled() and polling != "true":
+        raise ValueError("MCP event subscriptions require activity polling")
     task = None
+    notifications_task = None
     if polling == "true":
-        activity_store = ActivityStore(Path(os.environ["TP_ACTIVITY_POLL_DIR"]))
+        if mcp_events_enabled():
+            loop = asyncio.get_running_loop()
+            event = events_changed = asyncio.Event()
+            activity_store = ActivityStore(
+                Path(os.environ["TP_ACTIVITY_POLL_DIR"]),
+                on_events_changed=lambda: loop.call_soon_threadsafe(event.set),
+            )
+        else:
+            activity_store = ActivityStore(Path(os.environ["TP_ACTIVITY_POLL_DIR"]))
         task = asyncio.create_task(run_polling(activity_store))
+        if mcp_events_enabled():
+            notifications_task = asyncio.create_task(publish_events())
     try:
         async with manager.run():
             yield
@@ -215,6 +377,11 @@ async def lifespan(app: Starlette):
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        if notifications_task is not None:
+            notifications_task.cancel()
+            await asyncio.gather(notifications_task, return_exceptions=True)
+        legacy_subscribers.clear()
+        events_changed = None
         activity_store = None
         approval_store = None
         approval_token = None
@@ -333,7 +500,7 @@ app = Starlette(
         Route("/activity-events", activity_events),
         Route("/activity-events/{event_id}/ack", activity_events, methods=["POST"]),
         Route("/approvals/{proposal_id}", approval, methods=["GET", "POST"]),
-        Route("/mcp", StreamableHTTPASGIApp(manager), methods=["GET", "POST", "DELETE"]),
+        Route("/mcp", SubscriptionTransport(StreamableHTTPASGIApp(manager)), methods=["GET", "POST", "DELETE"]),
     ],
 )
 
