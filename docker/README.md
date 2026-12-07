@@ -95,6 +95,19 @@ The first successful scan establishes a baseline without notifications,
 including when it is empty. Both completion lists must succeed before
 advancing state. Poll failures are logged and retried.
 
+For standard workouts with a planned start, a durable reminder event is created
+30 minutes before that start, after re-reading the current planned workouts.
+The reminder is keyed by athlete, workout ID and start instant; a changed start
+can produce a new reminder. Explicit UTC offsets are respected; naive times are
+Europe/Zurich, and ambiguous or nonexistent local times are skipped. No reminder
+is emitted at or after the start, even after an outage. A workout discovered
+less than 30 minutes ahead can receive a late reminder, but hourly calendar
+refreshes can miss workouts added shortly before they start. Day-off entries
+are excluded; the coach must re-read and check the workout before relaying.
+Entries without an explicit time, including structured strength workouts whose
+list has no start time, cannot be reminded automatically. An active old cron
+for the same start can duplicate a reminder: migrate it before enabling this.
+
 Identities are athlete + workout kind + workout ID, not titles or timestamps.
 The private atomic state retains observed identities across restarts and queues
 only IDs, never activity text or metrics. It refuses a changed athlete or corrupt
@@ -106,15 +119,26 @@ ledger is retained indefinitely: monitor storage and do not delete it casually.
 
 `GET /activity-events` returns `{"events": [...]}` (up to 100 pending events).
 `POST /activity-events/<id>/ack` removes an event after durable acceptance
-by the consumer. Retrying an acknowledgement is safe. These routes, like MCP,
-have **no HTTP authentication** and are exclusively for the private MCP network.
+by the consumer. Retrying an acknowledgement is safe. This is an application
+HTTP queue, not a webhook or an MCP resource subscription. Consumers need not
+use Nanobot: completion events contain `id`, `athlete_id`, `kind` and
+`workout_id`; reminders also contain `event_type: "reminder"` and the planned
+start as a Unix timestamp in `planned_start`. A missing `event_type` means
+completion. Use the event `id` for deduplication, revalidate a reminder before
+delivery, and never deliver it after its planned start. Acknowledgement removes
+the event globally: this queue is intended for one logical consumer, not
+independent fan-out or per-subscriber offsets. Implement fan-out downstream.
+
+These routes, like MCP, have **no HTTP authentication** and are exclusively for the private MCP network.
 Anyone on that network can read or acknowledge events; never publish them.
-Health includes `activityPolling` with `initialized`, `lastSuccess`, `pending`,
-the polling `strategy`, and the next planned and fallback check timestamps.
+Health includes `activityPolling` with `initialized`, `lastSuccess`,
+`lastPlanRefresh`, `pending`, the polling `strategy`, and the next planned,
+fallback and reminder timestamps.
 Monitor a missing/stale successful scan (e.g. over 90 minutes) independently of
 HTTP availability and watch persistent polling errors.
-With polling enabled, health returns 503 before the first successful scan or
-after 90 minutes without one; allow a startup grace period for the initial scan.
+With polling enabled, health returns 503 before the first successful scan and
+planned-workout refresh, or after 90 minutes without either; allow a startup
+grace period for initial requests.
 
 The optional `docker/coach_activity_relay.py` runs in a Nanobot image, **not**
 the TrainingPeaks container. It uses the current Nanobot
@@ -128,7 +152,10 @@ the TrainingPeaks container. It uses the current Nanobot
 - `TP_ACTIVITY_URL`: the private MCP origin (default `http://trainingpeaks:3000`).
 
 It forwards events every 15 seconds and acknowledges only after an idempotent,
-durable local enqueue. A lost acknowledgement is retried with the same key.
+durable local enqueue. Expired reminders are acknowledged without enqueueing.
+A lost acknowledgement is retried with the same key. Deploy the updated relay
+before enabling the new reminder-producing MCP; older relays misinterpret
+reminder events as completed workouts.
 Acceptance is not proof of coach completion or Signal delivery: monitor trigger
 runs and Nestor's peer/channel outboxes. The trigger asks the coach to explicitly
 enqueue useful results to Nestor with a stable peer message ID; local trigger
