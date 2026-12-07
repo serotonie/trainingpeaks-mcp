@@ -805,6 +805,43 @@ async def tp_get_strength_workouts(start_date: str, end_date: str) -> dict[str, 
         }
 
 
+async def tp_get_completed_strength_workout_ids(start_date: str, end_date: str) -> dict[str, Any]:
+    """Read completion evidence, including device sessions with no completed sets."""
+    listed = await tp_get_strength_workouts(start_date, end_date)
+    if listed.get("isError"):
+        return listed
+    completed = []
+    async with TPClient() as client:
+        _, access, err = await _access(client)
+        if err:
+            return err
+        async with httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as http:
+            for workout in listed["workouts"]:
+                wid = workout["workout_id"]
+                response = await http.get(
+                    f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{wid}",
+                    headers=_headers(access),
+                )
+                if response.status_code != 200:
+                    return _map_status(response.status_code, response.text)
+                data = response.json().get("data")
+                if not isinstance(data, dict) or str(data.get("id")) != wid:
+                    raise ValueError("Invalid strength completion response")
+                duration = data.get("executedDurationInSeconds")
+                snapshot = data.get("snapshot") or {}
+                total = snapshot.get("totalSets", 0)
+                done = snapshot.get("completedSets", 0)
+                is_complete = (
+                    data.get("isComplete") is True
+                    or bool(data.get("completedDateTime"))
+                    or (isinstance(duration, (int, float)) and duration > 0)
+                    or (isinstance(total, int) and isinstance(done, int) and total > 0 and done >= total)
+                )
+                if is_complete:
+                    completed.append({"workout_id": wid, "completed": True})
+    return {"workouts": completed, "count": len(completed)}
+
+
 async def tp_get_strength_workout(workout_id: str) -> dict[str, Any]:
     """Get a strength workout's full detail: blocks, exercises, sets, weights.
 
