@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 from tp_mcp.tools.strength import tp_get_completed_strength_workout_ids
@@ -31,11 +32,12 @@ REMINDER_LEAD = 1800
 
 
 class ActivityStore:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, on_events_changed: Callable[[], None] | None = None):
         if not directory.is_dir():
             raise ValueError("TP_ACTIVITY_POLL_DIR must be an existing private directory")
         self.directory = directory
         self.path = directory / "activities.json"
+        self.on_events_changed = on_events_changed
 
     @contextmanager
     def locked(self):
@@ -111,6 +113,7 @@ class ActivityStore:
             temporary.unlink(missing_ok=True)
 
     def observe(self, athlete_id: int, activities: list[dict]):
+        changed = False
         with self.locked():
             data = self.read()
             first = data is None
@@ -125,6 +128,7 @@ class ActivityStore:
                     continue
                 seen.add(key)
                 if not first:
+                    changed = True
                     event_id = hashlib.sha256(f"{athlete_id}:{key}".encode()).hexdigest()
                     data["pending"][event_id] = {
                         "id": event_id, "athlete_id": athlete_id, **activity,
@@ -132,6 +136,8 @@ class ActivityStore:
             data["seen"] = sorted(seen)
             data["last_success"] = time.time()
             self.write(data)
+        if changed and self.on_events_changed:
+            self.on_events_changed()
 
     def sync_schedule(self, planned: list[dict], now: float):
         with self.locked():
@@ -156,6 +162,7 @@ class ActivityStore:
             self.write(data)
 
     def sync_reminders(self, athlete_id: int, planned: list[dict], now: float):
+        changed = False
         with self.locked():
             data = self.read()
             if data is None or data["athlete_id"] != athlete_id:
@@ -173,6 +180,7 @@ class ActivityStore:
                 if event_id in sent:
                     continue
                 if now >= start - REMINDER_LEAD:
+                    changed = True
                     data["pending"][event_id] = {
                         "id": event_id, "athlete_id": athlete_id,
                         "event_type": "reminder", "kind": "workout",
@@ -185,6 +193,8 @@ class ActivityStore:
             data["reminders_sent"] = sorted(sent)
             data["last_plan_refresh"] = now
             self.write(data)
+        if changed and self.on_events_changed:
+            self.on_events_changed()
 
     def next_reminder(self):
         with self.locked():
@@ -265,7 +275,9 @@ class ActivityStore:
                 return False
             del data["pending"][event_id]
             self.write(data)
-            return True
+        if self.on_events_changed:
+            self.on_events_changed()
+        return True
 
     def status(self):
         with self.locked():

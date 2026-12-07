@@ -30,6 +30,20 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_change_callback_runs_after_durable_event_changes(self):
+        snapshots = []
+        store = ActivityStore(Path(self.tmp.name), lambda: snapshots.append(store.pending()))
+        store.observe(42, [])
+        store.observe(42, [{"kind": "workout", "workout_id": "1"}])
+        self.assertEqual(len(snapshots), 1)
+        event_id = snapshots[0][0]["id"]
+        store.observe(42, [{"kind": "workout", "workout_id": "1"}])
+        self.assertEqual(len(snapshots), 1)
+        store.acknowledge(event_id)
+        store.acknowledge(event_id)
+        self.assertEqual(snapshots[-1], [])
+        self.assertEqual(len(snapshots), 2)
+
     def test_baseline_restart_transitions_and_ack(self):
         old = {"kind": "workout", "workout_id": "1"}
         new = {"kind": "workout", "workout_id": "2"}
