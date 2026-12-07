@@ -1,13 +1,22 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from starlette.testclient import TestClient
 from tp_mcp.tools.strength import tp_get_completed_strength_workout_ids
 
-from activity_polling import ActivityStore, completed_activities, poll_once
+from activity_polling import (
+    PLAN_POLL_DELAY,
+    PLAN_RETRY_INTERVAL,
+    PLAN_RETRY_LIMIT,
+    ActivityStore,
+    completed_activities,
+    planned_workout_schedule,
+    poll_once,
+)
 import server
 
 
@@ -56,6 +65,71 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
         snapshot["workouts"][0]["type"] = "completed"
         self.store.observe(42, completed_activities(snapshot, empty))
         self.assertEqual(self.store.pending()[0]["workout_id"], "1")
+
+    def test_planned_schedule_uses_local_time_and_skips_unusable_times(self):
+        now = datetime.fromisoformat("2026-07-01T10:00:00+02:00").timestamp()
+        response = {
+            "workouts": [
+                {
+                    "id": "1",
+                    "start_time_planned": "2026-07-01T12:00:00",
+                    "duration_planned": 1.5,
+                },
+                {"id": "2", "start_time_planned": None, "duration_planned": 1.0},
+            ],
+            "count": 2,
+        }
+        schedule = planned_workout_schedule(response, now)
+        expected_end = datetime.fromisoformat("2026-07-01T13:30:00+02:00").timestamp()
+        self.assertEqual(schedule, [{"id": "1", "planned_end": expected_end}])
+
+    def test_scheduled_retries_survive_restart_and_stop_after_limit(self):
+        now = datetime.fromisoformat("2026-07-01T10:00:00+02:00").timestamp()
+        planned_end = now + 60
+        self.store.observe(42, [])
+        self.store.sync_schedule([{"id": "1", "planned_end": planned_end}], now)
+        first_poll = planned_end + PLAN_POLL_DELAY
+        self.assertEqual(self.store.next_scheduled_poll(), first_poll)
+
+        for attempt in range(1, PLAN_RETRY_LIMIT + 1):
+            restarted = ActivityStore(Path(self.tmp.name))
+            restarted.record_scheduled_poll(first_poll + (attempt - 1) * PLAN_RETRY_INTERVAL)
+            expected = (
+                first_poll + attempt * PLAN_RETRY_INTERVAL
+                if attempt < PLAN_RETRY_LIMIT else None
+            )
+            self.assertEqual(restarted.next_scheduled_poll(), expected)
+        restarted.sync_schedule([{"id": "1", "planned_end": planned_end}], now + 3600)
+        self.assertIsNone(restarted.next_scheduled_poll())
+        restarted.sync_schedule([{"id": "1", "planned_end": planned_end + 300}], now + 3600)
+        self.assertEqual(restarted.next_scheduled_poll(), now + 3600)
+
+    def test_schedule_refresh_preserves_retries_only_for_unchanged_plans(self):
+        now = datetime.fromisoformat("2026-07-01T10:00:00+02:00").timestamp()
+        planned_end = now + 60
+        self.store.observe(42, [])
+        self.store.sync_schedule([{"id": "1", "planned_end": planned_end}], now)
+        self.store.record_scheduled_poll(planned_end + PLAN_POLL_DELAY)
+        retry_at = self.store.next_scheduled_poll()
+
+        self.store.sync_schedule([{"id": "1", "planned_end": planned_end}], now + 1)
+        self.assertEqual(self.store.next_scheduled_poll(), retry_at)
+        self.store.sync_schedule([{"id": "1", "planned_end": planned_end + 300}], now + 2)
+        self.assertEqual(self.store.next_scheduled_poll(), planned_end + 300 + PLAN_POLL_DELAY)
+
+    def test_nearby_planned_finishes_are_coalesced_into_one_scan(self):
+        now = datetime.fromisoformat("2026-07-01T10:00:00+02:00").timestamp()
+        self.store.observe(42, [])
+        self.store.sync_schedule([
+            {"id": "1", "planned_end": now},
+            {"id": "2", "planned_end": now + 180},
+        ], now)
+
+        self.store.record_scheduled_poll(now + PLAN_POLL_DELAY)
+        self.assertEqual(
+            self.store.next_scheduled_poll(),
+            now + PLAN_POLL_DELAY + PLAN_RETRY_INTERVAL,
+        )
 
     async def test_source_failure_never_advances_checkpoint(self):
         self.store.observe(42, [])
@@ -119,6 +193,9 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(client.post(url).json()["acknowledged"], events[0]["id"])
                     self.assertEqual(client.post(url).status_code, 200)
                     self.assertEqual(client.get("/activity-events").json()["events"], [])
+                    last_success = self.store.status()["lastSuccess"]
+                    with patch("server.time.time", return_value=last_success + 3601):
+                        self.assertEqual(client.get("/healthz").status_code, 200)
                     self.assertEqual(client.get("/healthz").status_code, 200)
                     with patch("server.time.time", return_value=10**12):
                         self.assertEqual(client.get("/healthz").status_code, 503)
