@@ -27,6 +27,7 @@ PLAN_RETRY_LIMIT = 4
 PLAN_COALESCE_WINDOW = 300
 PLAN_LOOKAHEAD_DAYS = 7
 HEALTH_MAX_STALE = 5400
+REMINDER_LEAD = 1800
 
 
 class ActivityStore:
@@ -81,6 +82,15 @@ class ActivityStore:
                 not isinstance(value, (int, float)) or not math.isfinite(value)
             ):
                 raise ValueError("Invalid activity polling schedule; restore it before continuing")
+        reminders = data.get("reminders", {})
+        sent = data.get("reminders_sent", [])
+        if (not isinstance(reminders, dict) or not isinstance(sent, list)
+                or any(not isinstance(key, str) for key in sent)):
+            raise ValueError("Invalid reminder state; restore it before continuing")
+        for key, start in reminders.items():
+            if (not isinstance(key, str) or not key.isdigit()
+                    or not isinstance(start, (int, float)) or not math.isfinite(start)):
+                raise ValueError("Invalid reminder state; restore it before continuing")
         return data
 
     def write(self, data):
@@ -144,6 +154,47 @@ class ActivityStore:
                     }
             data["scheduled"] = scheduled
             self.write(data)
+
+    def sync_reminders(self, athlete_id: int, planned: list[dict], now: float):
+        with self.locked():
+            data = self.read()
+            if data is None or data["athlete_id"] != athlete_id:
+                raise ValueError("Polling athlete changed or polling has not initialized")
+            sent = set(data.get("reminders_sent", []))
+            upcoming = {}
+            for workout in planned:
+                start = workout["planned_start"]
+                if start <= now:
+                    continue
+                workout_id = workout["id"]
+                event_id = hashlib.sha256(
+                    f"{athlete_id}:reminder:workout:{workout_id}:{start:.6f}".encode()
+                ).hexdigest()
+                if event_id in sent:
+                    continue
+                if now >= start - REMINDER_LEAD:
+                    data["pending"][event_id] = {
+                        "id": event_id, "athlete_id": athlete_id,
+                        "event_type": "reminder", "kind": "workout",
+                        "workout_id": workout_id, "planned_start": start,
+                    }
+                    sent.add(event_id)
+                else:
+                    upcoming[workout_id] = start
+            data["reminders"] = upcoming
+            data["reminders_sent"] = sorted(sent)
+            data["last_plan_refresh"] = now
+            self.write(data)
+
+    def next_reminder(self):
+        with self.locked():
+            data = self.read()
+            if data is None:
+                return None
+            return min(
+                (start - REMINDER_LEAD for start in data.get("reminders", {}).values()),
+                default=None,
+            )
 
     def finish_scheduled(self, completed: set[str]):
         with self.locked():
@@ -222,6 +273,7 @@ class ActivityStore:
             return {
                 "initialized": data is not None,
                 "lastSuccess": data.get("last_success") if data else None,
+                "lastPlanRefresh": data.get("last_plan_refresh") if data else None,
                 "pending": len(data["pending"]) if data else 0,
                 "strategy": "planned_end_with_hourly_fallback",
                 "scheduledWorkouts": (
@@ -236,6 +288,10 @@ class ActivityStore:
                     if data else None
                 ),
                 "nextFallbackPoll": data.get("fallback_at") if data else None,
+                "nextReminder": (
+                    min((start - REMINDER_LEAD for start in data.get("reminders", {}).values()), default=None)
+                    if data else None
+                ),
             }
 
 
@@ -318,12 +374,60 @@ def planned_workout_schedule(response: dict, now: float) -> list[dict]:
     return scheduled
 
 
+def planned_reminders(response: dict) -> list[dict]:
+    if (not isinstance(response, dict) or response.get("isError")
+            or not isinstance(response.get("workouts"), list)
+            or response.get("count") != len(response["workouts"])):
+        raise ValueError("Invalid or failed planned workout poll")
+    reminders = []
+    seen = set()
+    for workout in response["workouts"]:
+        if not isinstance(workout, dict):
+            raise ValueError("Invalid planned workout")
+        workout_id = workout.get("id")
+        if not isinstance(workout_id, str) or not workout_id.isdigit() or int(workout_id) <= 0:
+            raise ValueError("Invalid planned workout ID")
+        if workout_id in seen:
+            raise ValueError("Duplicate planned workout ID")
+        seen.add(workout_id)
+        start_value = workout.get("start_time_planned")
+        if workout.get("sport") == "DayOff" or not start_value:
+            continue
+        if not isinstance(start_value, str) or ("T" not in start_value and " " not in start_value):
+            LOG.warning("Skipping workout %s: planned start has no time", workout_id)
+            continue
+        try:
+            start = datetime.fromisoformat(start_value.removesuffix("Z") + "+00:00"
+                                           if start_value.endswith("Z") else start_value)
+        except (TypeError, ValueError):
+            LOG.warning("Skipping workout %s: invalid planned start", workout_id)
+            continue
+        if start.tzinfo is None:
+            first = start.replace(tzinfo=LOCAL_ZONE, fold=0)
+            second = start.replace(tzinfo=LOCAL_ZONE, fold=1)
+            if first.utcoffset() != second.utcoffset():
+                LOG.warning("Skipping workout %s: ambiguous or nonexistent local start", workout_id)
+                continue
+            start = first
+        reminders.append({"id": workout_id, "planned_start": start.timestamp()})
+    return reminders
+
+
 async def refresh_planned_schedule(store: ActivityStore, now: float):
+    from tp_mcp.client import TPClient
+
     today = datetime.fromtimestamp(now, LOCAL_ZONE).date()
     end = today + timedelta(days=PLAN_LOOKAHEAD_DAYS)
+    async with TPClient() as client:
+        athlete_id = await client.ensure_athlete_id()
+    if not isinstance(athlete_id, int) or isinstance(athlete_id, bool) or athlete_id <= 0:
+        raise ValueError("Unable to identify the polling athlete")
     response = await tp_get_workouts(today.isoformat(), end.isoformat(), "planned")
     planned = planned_workout_schedule(response, now)
-    await asyncio.to_thread(store.sync_schedule, planned, now)
+    reminders = planned_reminders(response)
+    finished_at = time.time()
+    await asyncio.to_thread(store.sync_reminders, athlete_id, reminders, finished_at)
+    await asyncio.to_thread(store.sync_schedule, planned, finished_at)
 
 
 async def run_polling(store: ActivityStore):
@@ -336,17 +440,24 @@ async def run_polling(store: ActivityStore):
         await asyncio.to_thread(store.set_fallback_at, now + 300)
 
     refresh_at = now
+    reminder_retry_at = now
     while True:
         now = time.time()
-        if now >= refresh_at:
+        reminder_at = await asyncio.to_thread(store.next_reminder)
+        if now >= refresh_at or (
+            reminder_at is not None and now >= max(reminder_at, reminder_retry_at)
+        ):
             try:
                 await refresh_planned_schedule(store, now)
                 refresh_at = now + PLAN_REFRESH_INTERVAL
+                reminder_retry_at = now
             except Exception:
                 LOG.exception("TrainingPeaks planned workout refresh failed")
                 refresh_at = now + 300
+                reminder_retry_at = now + 60
 
         scheduled_at = await asyncio.to_thread(store.next_scheduled_poll)
+        reminder_at = await asyncio.to_thread(store.next_reminder)
         fallback_at = await asyncio.to_thread(store.fallback_at)
         if fallback_at is None:
             fallback_at = now
@@ -370,6 +481,7 @@ async def run_polling(store: ActivityStore):
             refresh_at,
             fallback_at,
             scheduled_at if scheduled_at is not None else float("inf"),
+            max(reminder_at, reminder_retry_at) if reminder_at is not None else float("inf"),
         )
         try:
             await asyncio.sleep(max(1, next_wake - now))
