@@ -119,8 +119,17 @@ ledger is retained indefinitely: monitor storage and do not delete it casually.
 
 `GET /activity-events` returns `{"events": [...]}` (up to 100 pending events).
 `POST /activity-events/<id>/ack` removes an event after durable acceptance
-by the consumer. Retrying an acknowledgement is safe. These routes, like MCP,
-have **no HTTP authentication** and are exclusively for the private MCP network.
+by the consumer. Retrying an acknowledgement is safe. This is an application
+HTTP queue, not a webhook or an MCP resource subscription. Consumers need not
+use Nanobot: completion events contain `id`, `athlete_id`, `kind` and
+`workout_id`; reminders also contain `event_type: "reminder"` and the planned
+start as a Unix timestamp in `planned_start`. A missing `event_type` means
+completion. Use the event `id` for deduplication, revalidate a reminder before
+delivery, and never deliver it after its planned start. Acknowledgement removes
+the event globally: this queue is intended for one logical consumer, not
+independent fan-out or per-subscriber offsets. Implement fan-out downstream.
+
+These routes, like MCP, have **no HTTP authentication** and are exclusively for the private MCP network.
 Anyone on that network can read or acknowledge events; never publish them.
 Health includes `activityPolling` with `initialized`, `lastSuccess`,
 `lastPlanRefresh`, `pending`, the polling `strategy`, and the next planned,
