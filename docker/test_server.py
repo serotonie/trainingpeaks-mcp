@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import socket
 import threading
 import unittest
 import tempfile
@@ -9,7 +10,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from mcp.types import CallToolRequestParams, TextContent, Tool, ToolAnnotations
+from mcp.types import (
+    CallToolRequestParams, ReadResourceRequestParams, SubscribeRequestParams,
+    TextContent, Tool, ToolAnnotations, UnsubscribeRequestParams,
+)
 from starlette.testclient import TestClient
 from tp_mcp.client.http import APIResponse, TPClient, no_write_retry
 
@@ -18,6 +22,134 @@ import server
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_mcp_subscription_transports(self):
+        from contextlib import asynccontextmanager
+
+        import uvicorn
+        from mcp.client import Client
+        from mcp.server import Server
+        from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+        from activity_polling import ActivityStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            changed = asyncio.Event()
+            store = ActivityStore(Path(directory), changed.set)
+            store.observe(42, [])
+            mcp_server = Server(
+                "test",
+                on_list_tools=server.list_tools,
+                on_call_tool=server.call_tool,
+                on_list_resources=server.list_resources,
+                on_read_resource=server.read_resource,
+                on_subscribe_resource=server.subscribe_resource,
+                on_unsubscribe_resource=server.unsubscribe_resource,
+                on_subscriptions_listen=server.listen_handler,
+            )
+            manager = StreamableHTTPSessionManager(mcp_server, session_idle_timeout=1800)
+
+            @asynccontextmanager
+            async def lifespan(app):
+                async with manager.run():
+                    yield
+
+            app = Starlette(lifespan=lifespan, routes=[
+                Route("/mcp", server.SubscriptionTransport(StreamableHTTPASGIApp(manager)),
+                      methods=["GET", "POST", "DELETE"]),
+            ])
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            port = sock.getsockname()[1]
+            uvicorn_server = uvicorn.Server(uvicorn.Config(app, log_level="critical"))
+            received = asyncio.Event()
+
+            async def message_handler(message):
+                if getattr(message, "method", None) == "notifications/resources/updated":
+                    received.set()
+
+            with (
+                patch.dict(os.environ, {"TP_MCP_EVENTS_ENABLED": "true"}),
+                patch.object(server, "activity_store", store),
+                patch.object(server, "events_changed", changed),
+            ):
+                task = asyncio.create_task(uvicorn_server.serve(sockets=[sock]))
+                publisher = asyncio.create_task(server.publish_events())
+                try:
+                    async with asyncio.timeout(10):
+                        while not uvicorn_server.started:
+                            await asyncio.sleep(0.01)
+                        url = f"http://127.0.0.1:{port}/mcp"
+                        async with (
+                            Client(url, mode="legacy", message_handler=message_handler, cache=None) as legacy,
+                            Client(url, mode="2026-07-28", cache=None) as modern,
+                        ):
+                            await legacy.subscribe_resource(server.ACTIVITY_RESOURCE)
+                            async with modern.listen(resource_subscriptions=[server.ACTIVITY_RESOURCE]) as stream:
+                                await asyncio.sleep(0.1)
+                                store.observe(42, [{"kind": "workout", "workout_id": "2"}])
+                                event = await anext(stream)
+                                self.assertEqual(event.uri, server.ACTIVITY_RESOURCE)
+                                await received.wait()
+                                resource = await legacy.read_resource(server.ACTIVITY_RESOURCE)
+                                self.assertEqual(len(json.loads(resource.contents[0].text)["events"]), 1)
+                finally:
+                    uvicorn_server.should_exit = True
+                    publisher.cancel()
+                    await asyncio.gather(publisher, return_exceptions=True)
+                    await task
+                    server.legacy_subscribers.clear()
+
+    async def test_mcp_activity_resource_and_acknowledgement(self):
+        from activity_polling import ActivityStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityStore(Path(directory))
+            store.observe(42, [])
+            store.observe(42, [{"kind": "workout", "workout_id": "1"}])
+            with (
+                patch.dict(os.environ, {"TP_MCP_EVENTS_ENABLED": "true", "TP_LIVE_ENABLED": "false"}),
+                patch.object(server, "activity_store", store),
+            ):
+                listed = await server.list_resources(None, None)
+                self.assertIn(server.ACTIVITY_RESOURCE, [str(item.uri) for item in listed.resources])
+                params = ReadResourceRequestParams(uri=server.ACTIVITY_RESOURCE)
+                resource = await server.read_resource(None, params)
+                event = json.loads(resource.contents[0].text)["events"][0]
+                invalid = await server.call_tool(None, CallToolRequestParams(
+                    name=server.ACTIVITY_ACK_TOOL, arguments={"event_id": "not-an-id"},
+                ))
+                self.assertTrue(invalid.is_error)
+                self.assertEqual(len(store.pending()), 1)
+                for _ in range(2):
+                    result = await server.call_tool(None, CallToolRequestParams(
+                        name=server.ACTIVITY_ACK_TOOL, arguments={"event_id": event["id"]},
+                    ))
+                    self.assertFalse(result.is_error)
+                    self.assertEqual(json.loads(result.content[0].text)["acknowledged"], event["id"])
+                self.assertEqual(store.pending(), [])
+
+    async def test_legacy_subscriptions_are_bound_to_http_session(self):
+        from types import SimpleNamespace
+
+        request = SimpleNamespace(headers={"mcp-session-id": "test-session"})
+        session = SimpleNamespace(send_resource_updated=AsyncMock())
+        ctx = SimpleNamespace(request=request, session=session)
+        params = SubscribeRequestParams(uri=server.ACTIVITY_RESOURCE)
+        try:
+            with patch.object(server, "activity_store", object()):
+                await server.subscribe_resource(ctx, params)
+                self.assertIn("test-session", server.legacy_subscribers)
+                await server.unsubscribe_resource(
+                    ctx, UnsubscribeRequestParams(uri=server.ACTIVITY_RESOURCE),
+                )
+                self.assertNotIn("test-session", server.legacy_subscribers)
+                with self.assertRaisesRegex(ValueError, "Unknown"):
+                    await server.subscribe_resource(ctx, SubscribeRequestParams(uri="other://resource"))
+        finally:
+            server.legacy_subscribers.clear()
+
     async def test_approved_writes_are_not_retried_on_401(self):
         requests = []
 

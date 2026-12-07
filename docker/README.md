@@ -119,15 +119,29 @@ ledger is retained indefinitely: monitor storage and do not delete it casually.
 
 `GET /activity-events` returns `{"events": [...]}` (up to 100 pending events).
 `POST /activity-events/<id>/ack` removes an event after durable acceptance
-by the consumer. Retrying an acknowledgement is safe. This is an application
-HTTP queue, not a webhook or an MCP resource subscription. Consumers need not
-use Nanobot: completion events contain `id`, `athlete_id`, `kind` and
+by the consumer. Retrying an acknowledgement is safe. These are legacy
+application HTTP endpoints, not a webhook. Consumers need not use Nanobot:
+completion events contain `id`, `athlete_id`, `kind` and
 `workout_id`; reminders also contain `event_type: "reminder"` and the planned
 start as a Unix timestamp in `planned_start`. A missing `event_type` means
 completion. Use the event `id` for deduplication, revalidate a reminder before
 delivery, and never deliver it after its planned start. Acknowledgement removes
 the event globally: this queue is intended for one logical consumer, not
 independent fan-out or per-subscriber offsets. Implement fan-out downstream.
+
+For MCP subscriptions, opt in with `TP_MCP_EVENTS_ENABLED=true`. This switches
+the MCP HTTP transport to stateful sessions for older clients and exposes the
+resource `trainingpeaks://activity-events` with the same JSON queue. Its
+`tp_ack_activity_event` tool accepts `{"event_id":"<id>"}` and returns
+`{"acknowledged":"<id>"}`; it only changes the local queue, not TrainingPeaks,
+and is idempotent. Legacy clients use `resources/subscribe`; modern clients use
+`subscriptions/listen`. Sessions idle for 30 minutes are closed. Subscribe
+before reading and reread after every connection or reconnection: notifications
+are best-effort hints, not a durable event log. The HTTP and MCP interfaces
+acknowledge the same global queue; never run independent consumers together.
+Run a single MCP/polling process: notifications are local to that process.
+The acknowledgement tool is advertised even in TrainingPeaks read-only mode.
+It can discard events, so restrict which agents can call it.
 
 These routes, like MCP, have **no HTTP authentication** and are exclusively for the private MCP network.
 Anyone on that network can read or acknowledge events; never publish them.
