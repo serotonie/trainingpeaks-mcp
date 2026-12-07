@@ -23,7 +23,7 @@ from starlette.routing import Route
 from tp_mcp import server as upstream
 from tp_mcp.client.http import no_write_retry
 from approval import ApprovalError, ApprovalStore
-from activity_polling import ActivityStore, run_polling
+from activity_polling import HEALTH_MAX_STALE, ActivityStore, run_polling
 
 logger = logging.getLogger("trainingpeaks-http")
 approval_store: ApprovalStore | None = None
@@ -291,7 +291,8 @@ async def health(request: Request) -> JSONResponse:
     usage = os.statvfs("/tmp")
     polling = await asyncio.to_thread(activity_store.status) if activity_store else None
     healthy = polling is None or (
-        polling["lastSuccess"] is not None and time.time() - polling["lastSuccess"] < 1800
+        polling["lastSuccess"] is not None
+        and time.time() - polling["lastSuccess"] < HEALTH_MAX_STALE
     )
     return JSONResponse(
         {
