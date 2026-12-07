@@ -77,3 +77,56 @@ Use Python 3.12 when regenerating that lock.
 Unit and HTTP protocol tests run in the image build without contacting
 TrainingPeaks. The health endpoint reports the live-access flag so a healthy
 service is not mistaken for an authenticated TrainingPeaks connection.
+
+## Completed activity polling
+
+Set `TP_ACTIVITY_POLL_ENABLED=true` and mount an existing private writable
+directory at `TP_ACTIVITY_POLL_DIR`. Live access must also be enabled.
+The HTTP MCP process checks the authenticated athlete every 900 seconds,
+without an LLM. It reads the last 30 calendar days in Europe/Zurich, including
+structured strength details (device uploads can have zero completed sets).
+Only completed sessions are observed; a planned session that later completes
+is a new event. Manual completions are included. The first successful scan
+establishes a baseline without notifications, including when it is empty.
+Both lists must succeed before advancing state. Poll failures are logged.
+
+Identities are athlete + workout kind + workout ID, not titles or timestamps.
+The private atomic state retains observed identities across restarts and queues
+only IDs, never activity text or metrics. It refuses a changed athlete or corrupt
+state rather than silently resetting the baseline. Deleted/reappearing sessions
+and metric updates do not produce new events. Pairing that changes a workout ID
+can produce a new event. Imports dated more than 30 days ago are not detected;
+an outage longer than this window cannot be recovered exhaustively. The identity
+ledger is retained indefinitely: monitor storage and do not delete it casually.
+
+`GET /activity-events` returns `{"events": [...]}` (up to 100 pending events).
+`POST /activity-events/<id>/ack` removes an event after durable acceptance
+by the consumer. Retrying an acknowledgement is safe. These routes, like MCP,
+have **no HTTP authentication** and are exclusively for the private MCP network.
+Anyone on that network can read or acknowledge events; never publish them.
+Health includes `activityPolling` with `initialized`, `lastSuccess` and `pending`.
+Monitor a missing/stale successful scan (e.g. over 30 minutes) independently of
+HTTP availability and watch persistent polling errors.
+With polling enabled, health returns 503 before the first successful scan or
+after 30 minutes without one; allow a startup grace period for the initial scan.
+
+The optional `docker/coach_activity_relay.py` runs in a Nanobot image, **not**
+the TrainingPeaks container. It uses the current Nanobot
+`LocalTriggerStore.enqueue(..., idempotency_key=...)` interface and needs only:
+
+- `COACH_TRIGGER_WORKSPACE`: a workspace-shaped directory containing the coach's
+  mounted `triggers` directory, not its full workspace or OAuth storage;
+- `COACH_ACTIVITY_TRIGGER_ID_FILE`: an existing enabled local trigger bound to
+  `websocket:nestor-coach`;
+- `COACH_ACTIVITY_HEALTH_FILE`: a writable health marker;
+- `TP_ACTIVITY_URL`: the private MCP origin (default `http://trainingpeaks:3000`).
+
+It forwards events every 15 seconds and acknowledges only after an idempotent,
+durable local enqueue. A lost acknowledgement is retried with the same key.
+Acceptance is not proof of coach completion or Signal delivery: monitor trigger
+runs and Nestor's peer/channel outboxes. The trigger asks the coach to explicitly
+enqueue useful results to Nestor with a stable peer message ID; local trigger
+results are not automatically forwarded like cron results. An interrupted
+agent turn may replay, so inspect uncertain writes rather than repeating them.
+The relay is trusted and can enqueue coach turns; mount only the trigger
+directory. It receives no TrainingPeaks cookie or approval token.

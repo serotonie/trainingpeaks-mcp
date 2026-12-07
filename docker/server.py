@@ -1,7 +1,9 @@
+import asyncio
 import json
 import hmac
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -21,10 +23,12 @@ from starlette.routing import Route
 from tp_mcp import server as upstream
 from tp_mcp.client.http import no_write_retry
 from approval import ApprovalError, ApprovalStore
+from activity_polling import ActivityStore, run_polling
 
 logger = logging.getLogger("trainingpeaks-http")
 approval_store: ApprovalStore | None = None
 approval_token: str | None = None
+activity_store: ActivityStore | None = None
 
 APPROVAL_READ_ONLY_TOOLS = frozenset({
     "tp_analyze_workout", "tp_auth_status", "tp_download_workout_file",
@@ -174,7 +178,7 @@ manager = StreamableHTTPSessionManager(
 
 @asynccontextmanager
 async def lifespan(app: Starlette):
-    global approval_store, approval_token
+    global approval_store, approval_token, activity_store
     enabled = live_enabled()
     read_only()
     if approval_required():
@@ -195,10 +199,23 @@ async def lifespan(app: Starlette):
     if enabled and not os.environ.get("TP_AUTH_COOKIE"):
         raise RuntimeError("TP_AUTH_COOKIE is required when TP_LIVE_ENABLED=true")
     logger.info("Starting HTTP MCP; live access enabled: %s", enabled)
+    polling = os.environ.get("TP_ACTIVITY_POLL_ENABLED", "false")
+    if polling not in ("true", "false"):
+        raise ValueError("TP_ACTIVITY_POLL_ENABLED must be true or false")
+    if polling == "true" and not enabled:
+        raise ValueError("Activity polling requires TP_LIVE_ENABLED=true")
+    task = None
+    if polling == "true":
+        activity_store = ActivityStore(Path(os.environ["TP_ACTIVITY_POLL_DIR"]))
+        task = asyncio.create_task(run_polling(activity_store))
     try:
         async with manager.run():
             yield
     finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        activity_store = None
         approval_store = None
         approval_token = None
 
@@ -272,23 +289,46 @@ async def approval(request: Request) -> JSONResponse:
 
 async def health(request: Request) -> JSONResponse:
     usage = os.statvfs("/tmp")
+    polling = await asyncio.to_thread(activity_store.status) if activity_store else None
+    healthy = polling is None or (
+        polling["lastSuccess"] is not None and time.time() - polling["lastSuccess"] < 1800
+    )
     return JSONResponse(
         {
-            "status": "ok",
+            "status": "ok" if healthy else "polling_stale",
             "transport": "streamableHttp",
             "liveEnabled": live_enabled(),
             "readOnly": read_only(),
             "approvalRequired": approval_required(),
+            "activityPolling": polling,
             "tmpUsedBytes": (usage.f_blocks - usage.f_bfree) * usage.f_frsize,
             "tmpCapacityBytes": usage.f_blocks * usage.f_frsize,
-        }
+        },
+        status_code=200 if healthy else 503,
     )
+
+
+async def activity_events(request: Request) -> JSONResponse:
+    if activity_store is None:
+        return JSONResponse({"error": "Activity polling is disabled"}, status_code=503)
+    if request.method == "GET":
+        return JSONResponse(
+            {"events": (await asyncio.to_thread(activity_store.pending))[:100]},
+            headers={"Cache-Control": "no-store"},
+        )
+    event_id = request.path_params["event_id"]
+    if len(event_id) != 64 or any(c not in "0123456789abcdef" for c in event_id):
+        return JSONResponse({"error": "Invalid event ID"}, status_code=400)
+    await asyncio.to_thread(activity_store.acknowledge, event_id)
+    return JSONResponse({"acknowledged": event_id}, headers={"Cache-Control": "no-store"})
 
 
 app = Starlette(
     lifespan=lifespan,
     routes=[
         Route("/healthz", health),
+        Route("/activity-events", activity_events),
+        Route("/activity-events/{event_id}/ack", activity_events, methods=["POST"]),
         Route("/approvals/{proposal_id}", approval, methods=["GET", "POST"]),
         Route("/mcp", StreamableHTTPASGIApp(manager), methods=["GET", "POST", "DELETE"]),
     ],
