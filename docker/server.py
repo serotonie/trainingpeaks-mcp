@@ -293,6 +293,8 @@ async def health(request: Request) -> JSONResponse:
     healthy = polling is None or (
         polling["lastSuccess"] is not None
         and time.time() - polling["lastSuccess"] < HEALTH_MAX_STALE
+        and polling["lastPlanRefresh"] is not None
+        and time.time() - polling["lastPlanRefresh"] < HEALTH_MAX_STALE
     )
     return JSONResponse(
         {

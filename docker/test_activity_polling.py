@@ -14,8 +14,10 @@ from activity_polling import (
     PLAN_RETRY_LIMIT,
     ActivityStore,
     completed_activities,
+    planned_reminders,
     planned_workout_schedule,
     poll_once,
+    refresh_planned_schedule,
 )
 import server
 
@@ -131,6 +133,69 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
             now + PLAN_POLL_DELAY + PLAN_RETRY_INTERVAL,
         )
 
+    def test_reminders_skip_rest_missing_and_ambiguous_starts(self):
+        response = {"workouts": [
+            {"id": "1", "start_time_planned": "2026-07-01T12:00:00", "duration_planned": None},
+            {"id": "2", "start_time_planned": None},
+            {"id": "3", "start_time_planned": "2026-07-01T12:00:00", "sport": "DayOff"},
+            {"id": "4", "start_time_planned": "2026-10-25T02:30:00"},
+            {"id": "5", "start_time_planned": "2026-03-29T02:30:00"},
+            {"id": "6", "start_time_planned": "2026-10-25T02:30:00+01:00"},
+            {"id": "7", "start_time_planned": "2026-07-01"},
+            {"id": "8", "start_time_planned": "2026-07-01T10:00:00Z"},
+        ], "count": 8}
+        self.assertEqual(planned_reminders(response), [
+            {"id": "1", "planned_start": datetime.fromisoformat("2026-07-01T12:00:00+02:00").timestamp()},
+            {"id": "6", "planned_start": datetime.fromisoformat("2026-10-25T02:30:00+01:00").timestamp()},
+            {"id": "8", "planned_start": datetime.fromisoformat("2026-07-01T10:00:00+00:00").timestamp()},
+        ])
+
+    def test_reminder_dedup_reschedule_cancellation_and_restart(self):
+        self.store.observe(42, [])
+        start = 2_000_000_000.0
+        self.store.sync_reminders(42, [{"id": "1", "planned_start": start}], start - 3600)
+        self.assertEqual(self.store.next_reminder(), start - 1800)
+        self.store.sync_reminders(42, [], start - 1900)
+        self.assertIsNone(self.store.next_reminder())
+        self.store.sync_reminders(42, [{"id": "1", "planned_start": start}], start - 1800)
+        event = self.store.pending()[0]
+        self.assertEqual(event["event_type"], "reminder")
+        self.assertEqual(event["planned_start"], start)
+        self.store.acknowledge(event["id"])
+        restarted = ActivityStore(Path(self.tmp.name))
+        restarted.sync_reminders(42, [{"id": "1", "planned_start": start}], start - 900)
+        self.assertEqual(restarted.pending(), [])
+        restarted.sync_reminders(42, [{"id": "1", "planned_start": start + 300}], start - 900)
+        self.assertEqual(len(restarted.pending()), 1)
+        self.assertNotEqual(restarted.pending()[0]["id"], event["id"])
+        restarted.sync_reminders(42, [{"id": "2", "planned_start": start}], start)
+        self.assertEqual(len(restarted.pending()), 1)
+        with self.assertRaises(ValueError):
+            restarted.sync_reminders(43, [], start)
+
+    async def test_reminder_refresh_rechecks_current_plan_and_fails_closed(self):
+        start = datetime.fromisoformat("2026-07-01T12:00:00+02:00").timestamp()
+        self.store.observe(42, [])
+        self.store.sync_reminders(42, [{"id": "1", "planned_start": start}], start - 3600)
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.ensure_athlete_id.return_value = 42
+        workouts = AsyncMock(side_effect=[
+            {"isError": True},
+            {"workouts": [], "count": 0},
+        ])
+        with (
+            patch("tp_mcp.client.TPClient", return_value=client),
+            patch("activity_polling.tp_get_workouts", workouts),
+            patch("activity_polling.time.time", return_value=start - 1800),
+        ):
+            with self.assertRaises(ValueError):
+                await refresh_planned_schedule(self.store, start - 1800)
+            self.assertEqual(self.store.pending(), [])
+            await refresh_planned_schedule(self.store, start - 1800)
+        self.assertIsNone(self.store.next_reminder())
+        self.assertEqual(self.store.pending(), [])
+
     async def test_source_failure_never_advances_checkpoint(self):
         self.store.observe(42, [])
         before = self.store.path.read_bytes()
@@ -184,6 +249,7 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
             with TestClient(server.app) as client:
                 self.assertEqual(client.get("/activity-events").status_code, 503)
                 self.store.observe(42, [])
+                self.store.sync_reminders(42, [], self.store.status()["lastSuccess"])
                 self.store.observe(42, [{"kind": "workout", "workout_id": "1"}])
                 with patch.object(server, "activity_store", self.store):
                     events = client.get("/activity-events").json()["events"]
@@ -196,6 +262,9 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
                     last_success = self.store.status()["lastSuccess"]
                     with patch("server.time.time", return_value=last_success + 3601):
                         self.assertEqual(client.get("/healthz").status_code, 200)
+                        self.store.observe(42, [])
+                    with patch("server.time.time", return_value=last_success + 5401):
+                        self.assertEqual(client.get("/healthz").status_code, 503)
                     self.assertEqual(client.get("/healthz").status_code, 200)
                     with patch("server.time.time", return_value=10**12):
                         self.assertEqual(client.get("/healthz").status_code, 503)
@@ -239,6 +308,47 @@ class RelayTests(unittest.TestCase):
         store.enqueue.assert_called_with(
             "trigger", unittest.mock.ANY, idempotency_key="tp-activity:" + event["id"],
         )
+
+    def test_reminder_validation_expiry_and_stable_delivery(self):
+        import importlib.util
+        import io
+        import sys
+        import types
+
+        modules = {
+            "nanobot": types.ModuleType("nanobot"),
+            "nanobot.triggers": types.ModuleType("nanobot.triggers"),
+            "nanobot.triggers.local_store": types.ModuleType("nanobot.triggers.local_store"),
+        }
+        modules["nanobot.triggers.local_store"].LocalTriggerStore = MagicMock()
+        with patch.dict(sys.modules, modules):
+            spec = importlib.util.spec_from_file_location("relay_reminder_test", Path(__file__).with_name("coach_activity_relay.py"))
+            relay = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(relay)
+        store = MagicMock()
+        store.get.return_value = MagicMock(
+            enabled=True, channel="websocket", chat_id="nestor-coach",
+            session_key="websocket:nestor-coach",
+        )
+        event = {"id": "b" * 64, "kind": "workout", "workout_id": "1",
+                 "event_type": "reminder", "planned_start": 2000.0}
+
+        def responses():
+            return [io.BytesIO(json.dumps({"events": [event]}).encode()),
+                    io.BytesIO(json.dumps({"acknowledged": event["id"]}).encode())]
+
+        with patch.object(relay.time, "time", return_value=1900), patch.object(
+            relay.urllib.request, "urlopen", side_effect=responses()
+        ):
+            relay.relay_once(store, "trigger", "http://trainingpeaks:3000")
+        self.assertIn("vérifie", store.enqueue.call_args.args[1])
+        self.assertEqual(store.enqueue.call_args.kwargs["idempotency_key"], "tp-activity:" + event["id"])
+        store.reset_mock()
+        with patch.object(relay.time, "time", return_value=2000), patch.object(
+            relay.urllib.request, "urlopen", side_effect=responses()
+        ):
+            relay.relay_once(store, "trigger", "http://trainingpeaks:3000")
+        store.enqueue.assert_not_called()
 
 
 if __name__ == "__main__":
