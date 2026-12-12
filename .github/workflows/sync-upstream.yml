@@ -9,6 +9,10 @@ concurrency:
   group: upstream-release-sync
   cancel-in-progress: false
 
+# The checkout gains an `upstream` remote, which gh would otherwise target.
+env:
+  GH_REPO: ${{ github.repository }}
+
 jobs:
   check-release:
     runs-on: ubuntu-latest
